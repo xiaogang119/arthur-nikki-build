@@ -1,0 +1,101 @@
+name: Build Arthur RE-SS-01 LibWrt Nikki
+
+# push 到 main 即自动开编;也可在 Actions 页手动触发
+on:
+  push:
+    branches: [ main ]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 350
+    steps:
+      - name: Checkout build repo
+        uses: actions/checkout@v4
+
+      - name: Free disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc \
+            /opt/hostedtoolcache/CodeQL /usr/local/share/boost /usr/share/swift \
+            /usr/local/graalvm /usr/local/.ghcup 2>/dev/null || true
+          sudo docker image prune -af 2>/dev/null || true
+          df -h
+
+      - name: Install build deps
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential clang flex bison g++ gawk \
+            gcc-multilib g++-multilib gettext git libncurses-dev libssl-dev \
+            python3-distutils python3-setuptools rsync unzip zlib1g-dev \
+            file wget curl xsltproc swig device-tree-compiler zstd libelf-dev \
+            python3-pyelftools subversion
+
+      - name: Clone LibWrt 25.12-nss
+        run: |
+          git clone --depth 1 -b 25.12-nss \
+            https://github.com/LibWrt/LibWrt.git libwrt
+          git clone --depth 1 \
+            https://github.com/nikkinikki-org/OpenWrt-nikki.git \
+            libwrt/package/OpenWrt-nikki
+
+      - name: Feeds + config + verify
+        working-directory: libwrt
+        run: |
+          ./scripts/feeds update -a
+          ./scripts/feeds install -a
+          cp ../arthur-nikki.config .config
+          make defconfig
+          echo '--- config verification (must all hit) ---'
+          for k in 'CONFIG_TARGET_qualcommax_ipq60xx_DEVICE_jdcloud_re-ss-01=y' \
+                   'CONFIG_PACKAGE_luci-app-nikki=y' \
+                   'CONFIG_PACKAGE_nikki=y' \
+                   'CONFIG_PACKAGE_mihomo-meta=y' \
+                   'CONFIG_PACKAGE_kmod-nft-tproxy=y' \
+                   'CONFIG_PACKAGE_kmod-tun=y' \
+                   'CONFIG_PACKAGE_firewall4=y'; do
+            grep -q "^$k" .config && echo "OK  $k" || { echo "MISS $k"; exit 1; }
+          done
+          grep -E 'CONFIG_TARGET_qualcommax.*DEVICE' .config | grep '=y'
+
+      - name: Download sources
+        working-directory: libwrt
+        run: make download -j"$(nproc)"
+
+      - name: Compile
+        working-directory: libwrt
+        run: |
+          make -j"$(nproc)" || make -j1 V=s
+
+      - name: Collect firmware + checksums
+        working-directory: libwrt
+        run: |
+          mkdir -p ../out
+          cp bin/targets/qualcommax/ipq60xx/*jdcloud_re-ss-01*factory.bin ../out/ 2>/dev/null || true
+          cp bin/targets/qualcommax/ipq60xx/*jdcloud_re-ss-01*sysupgrade.bin ../out/ 2>/dev/null || true
+          cp bin/targets/qualcommax/ipq60xx/config.buildinfo ../out/ 2>/dev/null || true
+          cp bin/targets/qualcommax/ipq60xx/*.manifest ../out/ 2>/dev/null || true
+          ls -la ../out/
+          test -n "$(ls ../out/*factory.bin 2>/dev/null)" || { echo 'NO FACTORY BIN'; exit 1; }
+          cd ../out && sha256sum *.bin > FIRMWARE.sha256 && cat FIRMWARE.sha256
+
+      - name: Publish firmware as Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: build-${{ github.run_number }}
+          name: Arthur RE-SS-01 Nikki firmware (run ${{ github.run_number }})
+          body: |
+            LibWrt 25.12-nss + Nikki, JDCloud RE-SS-01, 1G partition layout.
+            Flash factory.bin via uboot (192.168.1.1), do NOT keep settings.
+            Verify against FIRMWARE.sha256 before flashing.
+          files: out/*
+
+      - name: Also keep as artifact (backup)
+        uses: actions/upload-artifact@v4
+        with:
+          name: arthur-nikki-firmware
+          path: out/*
+          retention-days: 7
